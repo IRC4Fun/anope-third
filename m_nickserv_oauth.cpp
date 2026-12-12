@@ -36,6 +36,15 @@ public:
         this->AllowUnregistered(true);
     }
 
+    // Usually the account isn't found because the user has never identified
+    // with their password yet, so point them at regular IDENTIFY.
+    void SendIdentifyHint(CommandSource &source, const Anope::string &username)
+    {
+        source.Reply(_("If you have not done so yet, please identify with your password first:\n"
+                       "\002/msg %s IDENTIFY %s \037password\037\002"),
+                     source.service->nick.c_str(), username.c_str());
+    }
+
     void Execute(CommandSource &source, const std::vector<Anope::string> &params) override
     {
         const Anope::string &username = params[0];
@@ -64,6 +73,7 @@ public:
         if (!na)
         {
             source.Reply(_("Account \002%s\002 is not registered."), username.c_str());
+            this->SendIdentifyHint(source, username);
             Log(me, "oauth") << u->GetMask() << " tried to IDENTIFYOAUTH as \002" << username << "\002 but account does not exist";
             u->BadPassword();
             return;
@@ -73,6 +83,7 @@ public:
         if (!nc)
         {
             source.Reply(_("Account \002%s\002 is not registered."), username.c_str());
+            this->SendIdentifyHint(source, username);
             u->BadPassword();
             return;
         }
