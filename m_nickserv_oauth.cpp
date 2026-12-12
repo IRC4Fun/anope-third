@@ -23,7 +23,9 @@ static Module *me;
 class CommandNSIdentifyOAuth final : public Command
 {
 public:
-    Anope::string jwt_secret;
+    // Raw HMAC key bytes (Base64-decoded from jwt_secret in modules.conf).
+    // Kept as std::string so binary bytes are never truncated by c_str().
+    std::string jwt_key;
     Anope::string jwt_issuer;
 
     CommandNSIdentifyOAuth(Module *creator)
@@ -46,6 +48,16 @@ public:
             return;
 
         Log(LOG_COMMAND, source, this) << "to authenticate as " << username << " using OAuth token";
+
+        // Without a key we cannot verify signatures, so accepting tokens
+        // would let anyone forge one. Refuse instead.
+        if (this->jwt_key.empty())
+        {
+            source.Reply(_("OAuth authentication is not available."));
+            Log(me, "oauth") << u->GetMask() << " tried to IDENTIFYOAUTH as \002" << username
+                             << "\002 but jwt_secret is not configured";
+            return;
+        }
 
         // Find the account
         NickAlias *na = NickAlias::Find(username);
@@ -80,33 +92,31 @@ public:
             std::string token_str(token.c_str());
             auto decoded = jwt::decode(token_str);
 
-            // Debug logging
-            Log(me, "oauth") << "Token decoded - Algorithm: " << decoded.get_algorithm();
-            if (decoded.has_issuer())
-                Log(me, "oauth") << "Token issuer: " << decoded.get_issuer();
-            if (decoded.has_payload_claim("sub"))
-                Log(me, "oauth") << "Token sub: " << decoded.get_payload_claim("sub").as_string();
-            
-            // Verify token signature and issuer if configured
-            if (!this->jwt_secret.empty())
+            // Verify signature (HS256 only), expiry and issuer. jwt-cpp checks
+            // exp/nbf/iat itself during verify() and throws if the token is
+            // expired or not yet valid.
+            auto verifier = jwt::verify()
+                .allow_algorithm(jwt::algorithm::hs256{this->jwt_key})
+                .leeway(30); // seconds of clock skew tolerance
+
+            // If an issuer is configured, it is mandatory: tokens with a
+            // missing or different "iss" claim are rejected.
+            if (!this->jwt_issuer.empty())
+                verifier.with_issuer(this->jwt_issuer.str());
+
+            verifier.verify(decoded);
+
+            // Require an expiry so a leaked token can't be used forever.
+            if (!decoded.has_expires_at())
             {
-                std::string secret_str(this->jwt_secret.c_str());
-                std::string expected_issuer(this->jwt_issuer.c_str());
-
-                Log(me, "oauth") << "Verifying with secret length: " << secret_str.length() 
-                                 << " expected issuer: " << expected_issuer;
-
-                auto verifier = jwt::verify()
-                    .allow_algorithm(jwt::algorithm::hs256{secret_str});
-
-                // Only verify issuer if the token has one AND we have an expected issuer
-                if (!expected_issuer.empty() && decoded.has_issuer())
-                    verifier.with_issuer(expected_issuer);
-
-                verifier.verify(decoded);
+                source.Reply(_("Invalid or malformed OAuth token."));
+                Log(me, "oauth") << u->GetMask() << " tried to IDENTIFYOAUTH as \002" << username
+                                 << "\002 with a token that has no expiry (exp) claim";
+                u->BadPassword();
+                return;
             }
 
-            // Extract username from token - check multiple possible claims
+            // Extract username from the (now verified) token
             std::string token_username;
             if (decoded.has_payload_claim("sub"))
                 token_username = decoded.get_payload_claim("sub").as_string();
@@ -114,39 +124,26 @@ public:
                 token_username = decoded.get_payload_claim("name").as_string();
             else if (decoded.has_payload_claim("username"))
                 token_username = decoded.get_payload_claim("username").as_string();
-            
-            // If no username in token, we need to look up by user_id
-            if (token_username.empty() && decoded.has_payload_claim("user_id"))
+
+            // A token must name the account it was issued for; otherwise any
+            // valid token could be used to identify as any nickname.
+            if (token_username.empty())
             {
-                Log(me, "oauth") << "Token contains user_id but no username claim - cannot verify identity match";
+                source.Reply(_("Invalid or malformed OAuth token."));
+                Log(me, "oauth") << u->GetMask() << " tried to IDENTIFYOAUTH as \002" << username
+                                 << "\002 with a token that has no username claim";
+                u->BadPassword();
+                return;
             }
 
             // Verify token username matches requested username
-            if (!token_username.empty())
+            if (!Anope::string(token_username).equals_ci(username))
             {
-                Anope::string token_user_anope(token_username.c_str());
-                if (!token_user_anope.equals_ci(username))
-                {
-                    source.Reply(_("Token username does not match requested account."));
-                    Log(me, "oauth") << u->GetMask() << " tried to IDENTIFYOAUTH as \002" << username 
-                                     << "\002 but token is for \002" << token_username << "\002";
-                    u->BadPassword();
-                    return;
-                }
-            }
-
-            // Check token expiration
-            if (decoded.has_expires_at())
-            {
-                auto exp_time = decoded.get_expires_at();
-                auto now = std::chrono::system_clock::now();
-                if (exp_time < now)
-                {
-                    source.Reply(_("OAuth token has expired."));
-                    Log(me, "oauth") << u->GetMask() << " tried to IDENTIFYOAUTH with expired token for \002" << username << "\002";
-                    u->BadPassword();
-                    return;
-                }
+                source.Reply(_("Token username does not match requested account."));
+                Log(me, "oauth") << u->GetMask() << " tried to IDENTIFYOAUTH as \002" << username
+                                 << "\002 but token is for \002" << token_username << "\002";
+                u->BadPassword();
+                return;
             }
 
             // Token is valid - identify the user
@@ -241,17 +238,34 @@ public:
         Anope::string jwt_secret = config.Get<const Anope::string>("jwt_secret", "");
         Anope::string jwt_issuer = config.Get<const Anope::string>("jwt_issuer", "");
         
-        // Update command with new config
-        commandnsidentifyoauth.jwt_secret = jwt_secret;
-        commandnsidentifyoauth.jwt_issuer = jwt_issuer;
-        
-        if (jwt_secret.empty())
+        // jwt_secret is Base64-encoded (same value as Django's EXTJWT_SECRET).
+        // Django signs with base64.b64decode(EXTJWT_SECRET), so we must verify
+        // with the decoded bytes, not the Base64 text itself.
+        std::string jwt_key;
+        if (!jwt_secret.empty())
         {
-            Log(this) << "Warning: jwt_secret not configured - JWT signature verification disabled";
+            try
+            {
+                jwt_key = jwt::base::decode<jwt::alphabet::base64>(jwt_secret.str());
+            }
+            catch (const std::exception &e)
+            {
+                throw ConfigException(this->name + ": jwt_secret is not valid Base64: " + e.what());
+            }
         }
-        
-        Log(this) << "IDENTIFYOAUTH command loaded (JWT verification: " 
-                  << (jwt_secret.empty() ? "disabled" : "enabled") << ")";
+
+        // Update command with new config
+        commandnsidentifyoauth.jwt_key = jwt_key;
+        commandnsidentifyoauth.jwt_issuer = jwt_issuer;
+
+        if (jwt_key.empty())
+        {
+            Log(this) << "Warning: jwt_secret not configured - IDENTIFYOAUTH will refuse all tokens";
+        }
+
+        Log(this) << "IDENTIFYOAUTH command loaded (JWT verification: "
+                  << (jwt_key.empty() ? "NOT CONFIGURED" : "enabled")
+                  << ", key length: " << jwt_key.length() << " bytes)";
     }
 };
 
